@@ -1,15 +1,22 @@
 import type { ClawdbotConfig, PluginRuntime, RuntimeEnv } from "openclaw/plugin-sdk/feishu";
+import { getSessionBindingService } from "openclaw/plugin-sdk/feishu";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createPluginRuntimeMock } from "../../test-utils/plugin-runtime-mock.js";
 import type { FeishuMessageEvent } from "./bot.js";
 import {
   buildBroadcastSessionKey,
   buildFeishuAgentBody,
+  clearFeishuThreadBindingRehydrationStateForTest,
   handleFeishuMessage,
   resolveBroadcastAgents,
   toMessageResourceType,
 } from "./bot.js";
 import { setFeishuRuntime } from "./runtime.js";
+import * as threadBindings from "./thread-bindings.js";
+import {
+  ensureFeishuThreadBindingManagerForAccount,
+  stopFeishuThreadBindingManager,
+} from "./thread-bindings.js";
 
 const {
   mockCreateFeishuReplyDispatcher,
@@ -139,6 +146,8 @@ describe("handleFeishuMessage command authorization", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearFeishuThreadBindingRehydrationStateForTest();
+    stopFeishuThreadBindingManager("default");
     mockShouldComputeCommandAuthorized.mockReset().mockReturnValue(true);
     mockResolveAgentRoute.mockReturnValue({
       agentId: "main",
@@ -1705,6 +1714,343 @@ describe("handleFeishuMessage command authorization", () => {
       expect.objectContaining({
         replyInThread: true,
         threadReply: true,
+      }),
+    );
+  });
+
+  it("keeps DM topic replies in-thread when inbound message contains root_id", async () => {
+    mockShouldComputeCommandAuthorized.mockReturnValue(false);
+
+    const cfg: ClawdbotConfig = {
+      channels: {
+        feishu: {
+          dmPolicy: "open",
+        },
+      },
+    } as ClawdbotConfig;
+
+    const event: FeishuMessageEvent = {
+      sender: { sender_id: { open_id: "ou-dm-thread" } },
+      message: {
+        message_id: "msg-dm-thread-reply",
+        chat_id: "oc-dm-thread",
+        chat_type: "p2p",
+        root_id: "om_dm_topic_root",
+        message_type: "text",
+        content: JSON.stringify({ text: "dm topic reply" }),
+      },
+    };
+
+    await dispatchMessage({ cfg, event });
+
+    expect(mockCreateFeishuReplyDispatcher).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replyToMessageId: "msg-dm-thread-reply",
+        skipReplyToInMessages: false,
+        rootId: "om_dm_topic_root",
+        threadReply: true,
+      }),
+    );
+  });
+
+  it("routes Feishu DM topic follow-ups via the bound conversation session", async () => {
+    mockShouldComputeCommandAuthorized.mockReturnValue(false);
+
+    const cfg: ClawdbotConfig = {
+      channels: {
+        feishu: {
+          dmPolicy: "open",
+        },
+      },
+    } as ClawdbotConfig;
+
+    ensureFeishuThreadBindingManagerForAccount({
+      cfg,
+      accountId: "default",
+      persist: false,
+      enableSweeper: false,
+    });
+    await getSessionBindingService().bind({
+      targetSessionKey: "agent:codex:acp:test-bound-session",
+      targetKind: "session",
+      conversation: {
+        channel: "feishu",
+        accountId: "default",
+        conversationId: "oc-dm-thread:thread:om_dm_topic_root",
+      },
+      placement: "current",
+      metadata: {
+        agentId: "codex",
+      },
+    });
+
+    const event: FeishuMessageEvent = {
+      sender: { sender_id: { open_id: "ou-dm-thread" } },
+      message: {
+        message_id: "msg-dm-thread-followup",
+        chat_id: "oc-dm-thread",
+        chat_type: "p2p",
+        root_id: "om_dm_topic_root",
+        message_type: "text",
+        content: JSON.stringify({ text: "继续" }),
+      },
+    };
+
+    await dispatchMessage({ cfg, event });
+
+    expect(mockFinalizeInboundContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        SessionKey: "agent:codex:acp:test-bound-session",
+      }),
+    );
+    expect(mockCreateFeishuReplyDispatcher).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: "codex",
+        threadConversationId: "oc-dm-thread:thread:om_dm_topic_root",
+      }),
+    );
+  });
+
+  it("routes Feishu thread-only follow-ups via the stored native thread id alias", async () => {
+    mockShouldComputeCommandAuthorized.mockReturnValue(false);
+
+    const cfg: ClawdbotConfig = {
+      channels: {
+        feishu: {
+          dmPolicy: "open",
+        },
+      },
+    } as ClawdbotConfig;
+
+    ensureFeishuThreadBindingManagerForAccount({
+      cfg,
+      accountId: "default",
+      persist: false,
+      enableSweeper: false,
+    });
+    await getSessionBindingService().bind({
+      targetSessionKey: "agent:codex:acp:test-bound-session",
+      targetKind: "session",
+      conversation: {
+        channel: "feishu",
+        accountId: "default",
+        conversationId: "oc-dm-thread:thread:om_dm_topic_root",
+      },
+      placement: "current",
+      metadata: {
+        agentId: "codex",
+        nativeThreadId: "omt_dm_topic_1",
+      },
+    });
+
+    const event: FeishuMessageEvent = {
+      sender: { sender_id: { open_id: "ou-dm-thread" } },
+      message: {
+        message_id: "msg-dm-thread-followup-2",
+        chat_id: "oc-dm-thread",
+        chat_type: "p2p",
+        thread_id: "omt_dm_topic_1",
+        message_type: "text",
+        content: JSON.stringify({ text: "继续第二条" }),
+      },
+    };
+
+    await dispatchMessage({ cfg, event });
+
+    expect(mockFinalizeInboundContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        SessionKey: "agent:codex:acp:test-bound-session",
+      }),
+    );
+    expect(mockCreateFeishuReplyDispatcher).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: "codex",
+        threadConversationId: "oc-dm-thread:thread:om_dm_topic_root",
+      }),
+    );
+  });
+
+  it("does not derive a per-message thread root for thread-only follow-ups", async () => {
+    mockShouldComputeCommandAuthorized.mockReturnValue(false);
+
+    const cfg: ClawdbotConfig = {
+      channels: {
+        feishu: {
+          dmPolicy: "open",
+        },
+      },
+    } as ClawdbotConfig;
+
+    ensureFeishuThreadBindingManagerForAccount({
+      cfg,
+      accountId: "default",
+      persist: false,
+      enableSweeper: false,
+    });
+    await getSessionBindingService().bind({
+      targetSessionKey: "agent:codex:acp:test-bound-session",
+      targetKind: "session",
+      conversation: {
+        channel: "feishu",
+        accountId: "default",
+        conversationId: "oc-dm-thread:thread:om_dm_topic_root",
+      },
+      placement: "current",
+      metadata: {
+        agentId: "codex",
+        nativeThreadId: "omt_dm_topic_2",
+      },
+    });
+
+    const event: FeishuMessageEvent = {
+      sender: { sender_id: { open_id: "ou-dm-thread" } },
+      message: {
+        message_id: "msg-dm-thread-followup-3",
+        chat_id: "oc-dm-thread",
+        chat_type: "p2p",
+        thread_id: "omt_dm_topic_2",
+        parent_id: "om_reply_1",
+        message_type: "text",
+        content: JSON.stringify({ text: "继续第三条" }),
+      },
+    };
+
+    await dispatchMessage({ cfg, event });
+
+    expect(mockFinalizeInboundContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        SessionKey: "agent:codex:acp:test-bound-session",
+        MessageThreadId: undefined,
+        RootMessageId: undefined,
+        NativeChannelId: "oc-dm-thread:thread:om_dm_topic_root",
+      }),
+    );
+  });
+
+  it("rehydrates missing thread bindings at most once within the cooldown window", async () => {
+    mockShouldComputeCommandAuthorized.mockReturnValue(false);
+
+    const cfg: ClawdbotConfig = {
+      channels: {
+        feishu: {
+          dmPolicy: "open",
+        },
+      },
+    } as ClawdbotConfig;
+
+    ensureFeishuThreadBindingManagerForAccount({
+      cfg,
+      accountId: "default",
+      persist: false,
+      enableSweeper: false,
+    });
+
+    const ensureSpy = vi.spyOn(threadBindings, "ensureFeishuThreadBindingManagerForAccount");
+    const rehydrateSpy = vi.spyOn(threadBindings, "rehydrateFeishuThreadBindingManagerForAccount");
+    const stopSpy = vi.spyOn(threadBindings, "stopFeishuThreadBindingManager");
+
+    const firstEvent: FeishuMessageEvent = {
+      sender: { sender_id: { open_id: "ou-dm-thread" } },
+      message: {
+        message_id: "msg-dm-thread-miss-1",
+        chat_id: "oc-dm-thread",
+        chat_type: "p2p",
+        root_id: "om_dm_topic_root_missing",
+        message_type: "text",
+        content: JSON.stringify({ text: "第一次" }),
+      },
+    };
+
+    const secondEvent: FeishuMessageEvent = {
+      sender: { sender_id: { open_id: "ou-dm-thread" } },
+      message: {
+        message_id: "msg-dm-thread-miss-2",
+        chat_id: "oc-dm-thread",
+        chat_type: "p2p",
+        root_id: "om_dm_topic_root_missing",
+        message_type: "text",
+        content: JSON.stringify({ text: "第二次" }),
+      },
+    };
+
+    await dispatchMessage({ cfg, event: firstEvent });
+    await dispatchMessage({ cfg, event: secondEvent });
+
+    expect(stopSpy).not.toHaveBeenCalled();
+    expect(ensureSpy).toHaveBeenCalledTimes(2);
+    expect(rehydrateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("synthesizes a thread-scoped NativeChannelId for rootless follow-ups before alias recovery", async () => {
+    mockShouldComputeCommandAuthorized.mockReturnValue(false);
+
+    const cfg: ClawdbotConfig = {
+      channels: {
+        feishu: {
+          dmPolicy: "open",
+        },
+      },
+    } as ClawdbotConfig;
+
+    const event: FeishuMessageEvent = {
+      sender: { sender_id: { open_id: "ou-dm-thread" } },
+      message: {
+        message_id: "msg-dm-thread-rootless",
+        chat_id: "oc-dm-thread",
+        chat_type: "p2p",
+        thread_id: "omt_dm_topic_2",
+        parent_id: "om_reply_1",
+        message_type: "text",
+        content: JSON.stringify({ text: "继续但还没恢复 alias" }),
+      },
+    };
+
+    await dispatchMessage({ cfg, event });
+
+    expect(mockFinalizeInboundContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        MessageThreadId: undefined,
+        RootMessageId: undefined,
+        NativeChannelId: "oc-dm-thread:thread:msg-dm-thread-rootless",
+      }),
+    );
+  });
+
+  it("uses the topic root message id for group topic roots when only thread_id is present", async () => {
+    mockShouldComputeCommandAuthorized.mockReturnValue(false);
+
+    const cfg: ClawdbotConfig = {
+      channels: {
+        feishu: {
+          groups: {
+            "oc-group": {
+              requireMention: false,
+              groupSessionScope: "group",
+            },
+          },
+        },
+      },
+    } as ClawdbotConfig;
+
+    const event: FeishuMessageEvent = {
+      sender: { sender_id: { open_id: "ou-group-topic-root" } },
+      message: {
+        message_id: "om_group_topic_root",
+        chat_id: "oc-group",
+        chat_type: "group",
+        thread_id: "omt_group_topic_1",
+        message_type: "text",
+        content: JSON.stringify({ text: "start topic-bound codex session" }),
+      },
+    };
+
+    await dispatchMessage({ cfg, event });
+
+    expect(mockFinalizeInboundContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        MessageThreadId: "om_group_topic_root",
+        RootMessageId: "om_group_topic_root",
+        NativeChannelId: "oc-group:thread:om_group_topic_root",
       }),
     );
   });

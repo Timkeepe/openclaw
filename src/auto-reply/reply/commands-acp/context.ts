@@ -38,6 +38,30 @@ export function resolveAcpCommandThreadId(params: HandleCommandsParams): string 
   return threadId || undefined;
 }
 
+export function resolveAcpCommandCurrentMessageId(
+  params: HandleCommandsParams,
+): string | undefined {
+  return (
+    normalizeString(params.ctx.MessageSidFull) ||
+    normalizeString(params.ctx.MessageSid) ||
+    normalizeString(params.ctx.MessageSidFirst) ||
+    normalizeString(params.ctx.MessageSidLast) ||
+    undefined
+  );
+}
+
+function resolveNativeConversationId(params: HandleCommandsParams): string | undefined {
+  const nativeConversationId = normalizeString(params.ctx.NativeChannelId);
+  return nativeConversationId || undefined;
+}
+
+function isThreadScopedConversationId(conversationId: string | undefined): boolean {
+  return (
+    typeof conversationId === "string" &&
+    (conversationId.includes(":thread:") || conversationId.includes(":topic:"))
+  );
+}
+
 export function resolveAcpCommandConversationId(params: HandleCommandsParams): string | undefined {
   const channel = resolveAcpCommandChannel(params);
   if (channel === "telegram") {
@@ -65,10 +89,15 @@ export function resolveAcpCommandConversationId(params: HandleCommandsParams): s
       );
     }
   }
-  return resolveConversationIdFromTargets({
+  const nativeConversationId = resolveNativeConversationId(params);
+  if (isThreadScopedConversationId(nativeConversationId)) {
+    return nativeConversationId;
+  }
+  const targetConversationId = resolveConversationIdFromTargets({
     threadId: params.ctx.MessageThreadId,
     targets: [params.ctx.OriginatingTo, params.command.to, params.ctx.To],
   });
+  return targetConversationId ?? nativeConversationId;
 }
 
 function parseDiscordParentChannelFromSessionKey(raw: unknown): string | undefined {
@@ -136,13 +165,16 @@ export function resolveAcpCommandBindingContext(params: HandleCommandsParams): {
   threadId?: string;
   conversationId?: string;
   parentConversationId?: string;
+  currentMessageId?: string;
 } {
   const parentConversationId = resolveAcpCommandParentConversationId(params);
+  const currentMessageId = resolveAcpCommandCurrentMessageId(params);
   return {
     channel: resolveAcpCommandChannel(params),
     accountId: resolveAcpCommandAccountId(params),
     threadId: resolveAcpCommandThreadId(params),
     conversationId: resolveAcpCommandConversationId(params),
     ...(parentConversationId ? { parentConversationId } : {}),
+    ...(currentMessageId ? { currentMessageId } : {}),
   };
 }
