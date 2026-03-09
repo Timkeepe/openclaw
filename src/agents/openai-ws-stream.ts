@@ -56,6 +56,8 @@ interface WsSession {
   manager: OpenAIWebSocketManager;
   /** Number of messages that were in context.messages at the END of the last streamFn call. */
   lastContextLength: number;
+  /** Stable snapshot of the boundary message at lastContextLength-1. */
+  lastContextBoundaryKey: string | null;
   /** True if the connection has been established at least once. */
   everConnected: boolean;
   /** True once a best-effort warm-up attempt has run for this session. */
@@ -101,12 +103,44 @@ export function hasWsSession(sessionId: string): boolean {
 
 type AnyMessage = Message & { role: string; content: unknown };
 
+type ToolResultMessage = Message & {
+  role: "toolResult";
+  toolCallId?: string;
+  toolUseId?: string;
+};
+
 function toNonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") {
     return null;
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function isToolResultMessage(message: Message): message is ToolResultMessage {
+  return (message as AnyMessage).role === "toolResult";
+}
+
+function collectAssistantToolCallIds(messages: Message[]): Set<string> {
+  const callIds = new Set<string>();
+
+  for (const message of messages) {
+    const m = message as AnyMessage;
+    if (m.role !== "assistant" || !Array.isArray(m.content)) {
+      continue;
+    }
+    for (const block of m.content as Array<{ type?: string; id?: string }>) {
+      if (block.type !== "toolCall") {
+        continue;
+      }
+      const callId = toNonEmptyString(block.id);
+      if (callId) {
+        callIds.add(callId);
+      }
+    }
+  }
+
+  return callIds;
 }
 
 /** Convert pi-ai content (string | ContentPart[]) to plain text. */
@@ -451,6 +485,7 @@ export function createOpenAIWebSocketStreamFn(
         session = {
           manager,
           lastContextLength: 0,
+          lastContextBoundaryKey: null,
           everConnected: false,
           warmUpAttempted: false,
           broken: false,
@@ -524,28 +559,77 @@ export function createOpenAIWebSocketStreamFn(
       }
 
       // ── 3. Compute incremental vs full input ─────────────────────────────
-      const prevResponseId = session.manager.previousResponseId;
+      let prevResponseId = session.manager.previousResponseId;
       let inputItems: InputItem[];
 
+      const resetReplayState = (reason: string) => {
+        log.warn(`[ws-stream] session=${sessionId}: ${reason}`);
+        session.manager.clearPreviousResponseId();
+        prevResponseId = null;
+        session.lastContextLength = 0;
+        session.lastContextBoundaryKey = null;
+      };
+
+      // Validate replay boundary before attempting incremental send.
       if (prevResponseId && session.lastContextLength > 0) {
-        // Subsequent turn: only send new messages (tool results) since last call
-        const newMessages = context.messages.slice(session.lastContextLength);
-        // Filter to only tool results — the assistant message is already in server context
-        const toolResults = newMessages.filter((m) => (m as AnyMessage).role === "toolResult");
-        if (toolResults.length === 0) {
-          // Shouldn't happen in a well-formed turn, but fall back to full context
-          log.debug(
-            `[ws-stream] session=${sessionId}: no new tool results found; sending full context`,
+        const boundaryIndex = session.lastContextLength - 1;
+        const boundaryMessage = boundaryIndex >= 0 ? context.messages[boundaryIndex] : null;
+        const boundaryKey = boundaryMessage ? JSON.stringify(boundaryMessage) : null;
+        if (
+          session.lastContextBoundaryKey != null &&
+          boundaryKey !== session.lastContextBoundaryKey
+        ) {
+          resetReplayState(
+            "context boundary drift detected; clearing previous_response_id and replay cursor",
+          );
+        }
+      }
+
+      if (prevResponseId && session.lastContextLength > 0) {
+        const replayWindow = context.messages.slice(session.lastContextLength);
+        const incrementalToolResults = replayWindow.filter(isToolResultMessage);
+
+        if (incrementalToolResults.length === 0) {
+          resetReplayState(
+            "no incremental tool results available for replay; resetting to full-context send",
           );
           inputItems = buildFullInput(context);
+          log.debug(
+            `[ws-stream] session=${sessionId}: full context send (${inputItems.length} items) after replay reset`,
+          );
         } else {
-          inputItems = convertMessagesToInputItems(toolResults);
+          inputItems = convertMessagesToInputItems(incrementalToolResults);
+
+          // Validate that every tool-result call_id maps to an assistant toolCall in context.
+          const knownCallIds = collectAssistantToolCallIds(context.messages);
+          const outputIds = Array.from(
+            new Set(
+              inputItems
+                .filter(
+                  (i): i is Extract<InputItem, { type: "function_call_output" }> =>
+                    i.type === "function_call_output",
+                )
+                .map((i) => i.call_id),
+            ),
+          );
+          const unknownOutputs = outputIds.filter((id) => !knownCallIds.has(id));
+
+          if (unknownOutputs.length > 0) {
+            resetReplayState(
+              `tool-result replay has unknown call_id(s) without matching assistant toolCall in context; unknown=${unknownOutputs.join(",")}`,
+            );
+            inputItems = buildFullInput(context);
+            log.debug(
+              `[ws-stream] session=${sessionId}: full context send (${inputItems.length} items) after replay call_id mismatch`,
+            );
+          } else {
+            log.debug(
+              `[ws-stream] session=${sessionId}: incremental tool-result send (${inputItems.length} items) previous_response_id=${prevResponseId}`,
+            );
+          }
         }
-        log.debug(
-          `[ws-stream] session=${sessionId}: incremental send (${inputItems.length} tool results) previous_response_id=${prevResponseId}`,
-        );
       } else {
-        // First turn: send full context
+        // First turn or replay-state reset: send full context
         inputItems = buildFullInput(context);
         log.debug(
           `[ws-stream] session=${sessionId}: full context send (${inputItems.length} items)`,
@@ -670,6 +754,11 @@ export function createOpenAIWebSocketStreamFn(
             cleanup();
             // Update session state
             session.lastContextLength = capturedContextLength;
+            const boundaryIndex = capturedContextLength - 1;
+            const boundaryMessage = boundaryIndex >= 0 ? context.messages[boundaryIndex] : null;
+            session.lastContextBoundaryKey = boundaryMessage
+              ? JSON.stringify(boundaryMessage)
+              : null;
             // Build and emit the assistant message
             const assistantMsg = buildAssistantMessageFromResponse(event.response, {
               api: model.api,
