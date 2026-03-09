@@ -10,6 +10,7 @@ import {
   parseLaunchctlPrint,
   repairLaunchAgentBootstrap,
   restartLaunchAgent,
+  resolveGatewayLogPaths,
   resolveLaunchAgentPlistPath,
 } from "./launchd.js";
 
@@ -445,5 +446,22 @@ describe("resolveLaunchAgentPlistPath", () => {
     },
   ])("$name", ({ env, expected }) => {
     expect(resolveLaunchAgentPlistPath(env)).toBe(expected);
+  });
+});
+
+describe("resolveGatewayLogPaths", () => {
+  it("normalizes mixed separators to POSIX paths for launchd plist output", () => {
+    const env = {
+      HOME: "/Users/test",
+      OPENCLAW_STATE_DIR: "/Users/test\\.openclaw",
+    };
+    const paths = resolveGatewayLogPaths(env);
+
+    expect(paths.logDir).not.toContain("\\");
+    expect(paths.stdoutPath).not.toContain("\\");
+    expect(paths.stderrPath).not.toContain("\\");
+    expect(paths.logDir.endsWith("/Users/test/.openclaw/logs")).toBe(true);
+    expect(paths.stdoutPath.endsWith("/Users/test/.openclaw/logs/gateway.log")).toBe(true);
+    expect(paths.stderrPath.endsWith("/Users/test/.openclaw/logs/gateway.err.log")).toBe(true);
   });
 });
