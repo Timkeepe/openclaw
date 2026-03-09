@@ -1,5 +1,5 @@
 ---
-summary: "Web search + fetch tools (Brave, Gemini, Grok, Kimi, and Perplexity providers)"
+summary: "Web search + fetch tools (Brave, Exa, Gemini, Grok, Kimi, and Perplexity providers)"
 read_when:
   - You want to enable web_search or web_fetch
   - You need Brave or Perplexity Search API key setup
@@ -11,7 +11,7 @@ title: "Web Tools"
 
 OpenClaw ships two lightweight web tools:
 
-- `web_search` — Search the web using Brave Search API, Gemini with Google Search grounding, Grok, Kimi, or Perplexity Search API.
+- `web_search` — Search the web using Brave Search API, Exa, Gemini with Google Search grounding, Grok, Kimi, or Perplexity Search API.
 - `web_fetch` — HTTP fetch + readable extraction (HTML → markdown/text).
 
 These are **not** browser automation. For JS-heavy sites or logins, use the
@@ -32,6 +32,7 @@ See [Brave Search setup](/brave-search) and [Perplexity Search setup](/perplexit
 | Provider                  | Result shape                       | Provider-specific filters                    | Notes                                                                          | API key                                     |
 | ------------------------- | ---------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------- |
 | **Brave Search API**      | Structured results with snippets   | `country`, `language`, `ui_lang`, time       | Supports Brave `llm-context` mode                                              | `BRAVE_API_KEY`                             |
+| **Exa**                   | Structured results with snippets   | —                                            | Neural search; contents cost extra per page                                    | `EXA_API_KEY`                               |
 | **Gemini**                | AI-synthesized answers + citations | —                                            | Uses Google Search grounding                                                   | `GEMINI_API_KEY`                            |
 | **Grok**                  | AI-synthesized answers + citations | —                                            | Uses xAI web-grounded responses                                                | `XAI_API_KEY`                               |
 | **Kimi**                  | AI-synthesized answers + citations | —                                            | Uses Moonshot web search                                                       | `KIMI_API_KEY` / `MOONSHOT_API_KEY`         |
@@ -46,12 +47,25 @@ The table above is alphabetical. If no `provider` is explicitly set, runtime aut
 3. **Grok** — `XAI_API_KEY` env var or `tools.web.search.grok.apiKey` config
 4. **Kimi** — `KIMI_API_KEY` / `MOONSHOT_API_KEY` env var or `tools.web.search.kimi.apiKey` config
 5. **Perplexity** — `PERPLEXITY_API_KEY`, `OPENROUTER_API_KEY`, or `tools.web.search.perplexity.apiKey` config
+6. **Exa** — `EXA_API_KEY` env var or `tools.web.search.exa.apiKey` config
 
 If no keys are found, it falls back to Brave (you'll get a missing-key error prompting you to configure one).
 
 ## Setting up web search
 
 Use `openclaw configure --section web` to set up your API key and choose a provider.
+
+```json5
+{
+  tools: {
+    web: {
+      search: {
+        provider: "brave", // or "exa" or "gemini" or "grok" or "kimi" or "perplexity"
+      },
+    },
+  },
+}
+```
 
 ### Brave Search
 
@@ -203,6 +217,48 @@ For a gateway install, put it in `~/.openclaw/.env`.
 - The default model (`gemini-2.5-flash`) is fast and cost-effective.
   Any Gemini model that supports grounding can be used.
 
+## Using Exa (neural search)
+
+Exa provides neural search that understands meaning, not just keywords. It returns structured results with titles, URLs, and optional content snippets.
+
+### Getting an Exa API key
+
+1. Create an account at [https://exa.ai/](https://exa.ai/)
+2. Generate an API key in your dashboard
+3. Set `EXA_API_KEY` in the Gateway environment, or configure `tools.web.search.exa.apiKey`
+
+### Setting up Exa search
+
+```json5
+{
+  tools: {
+    web: {
+      search: {
+        provider: "exa",
+        exa: {
+          // API key (optional if EXA_API_KEY is set)
+          apiKey: "your-exa-key",
+          // Search type: "auto" (default), "neural", or "keyword"
+          type: "auto",
+          // Include page text snippets (default: false; costs extra)
+          contents: false,
+        },
+      },
+    },
+  },
+}
+```
+
+**Environment alternative:** set `EXA_API_KEY` in the Gateway environment.
+For a gateway install, put it in `~/.openclaw/.env`.
+
+### Exa notes
+
+- Exa's neural search mode understands query intent and finds semantically relevant results even without exact keyword matches.
+- The `type` option controls the search strategy: `"auto"` lets Exa choose, `"neural"` forces semantic search, `"keyword"` forces traditional matching.
+- **Cost:** Exa charges per search request ($7/1k requests for 1-10 results). Setting `contents: true` adds an extra per-page charge ($1/1k pages) for text snippets. Contents are off by default to keep costs predictable.
+- See [Exa pricing](https://exa.ai/pricing) for current rates and free tier details (1,000 free requests/month).
+
 ## web_search
 
 Search the web using your configured provider.
@@ -215,6 +271,7 @@ Search the web using your configured provider.
   - **Gemini**: `GEMINI_API_KEY` or `tools.web.search.gemini.apiKey`
   - **Grok**: `XAI_API_KEY` or `tools.web.search.grok.apiKey`
   - **Kimi**: `KIMI_API_KEY`, `MOONSHOT_API_KEY`, or `tools.web.search.kimi.apiKey`
+  - **Exa**: `EXA_API_KEY` or `tools.web.search.exa.apiKey`
   - **Perplexity**: `PERPLEXITY_API_KEY`, `OPENROUTER_API_KEY`, or `tools.web.search.perplexity.apiKey`
 
 ### Config
