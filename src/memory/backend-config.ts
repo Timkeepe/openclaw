@@ -18,6 +18,42 @@ export type ResolvedMemoryBackendConfig = {
   backend: MemoryBackend;
   citations: MemoryCitationsMode;
   qmd?: ResolvedQmdConfig;
+  chain?: ResolvedChainConfig;
+};
+
+// Chain Memory Backend 配置
+export type ResolvedChainConfig = {
+  providers: ResolvedChainProvider[];
+  global?: {
+    defaultTimeout: number;
+    enableAsyncWrite: boolean;
+    enableFallback: boolean;
+    healthCheckInterval: number;
+  };
+};
+
+export type ResolvedChainProvider = {
+  name: string;
+  priority: "primary" | "secondary" | "fallback";
+  backend?: string;
+  plugin?: string;
+  enabled: boolean;
+  writeMode: "sync" | "async";
+  timeout: {
+    add: number;
+    search: number;
+    update: number;
+    delete: number;
+  };
+  retry: {
+    maxAttempts: number;
+    backoffMs: number;
+  };
+  circuitBreaker: {
+    failureThreshold: number;
+    resetTimeoutMs: number;
+  };
+  [key: string]: unknown;
 };
 
 export type ResolvedQmdCollection = {
@@ -300,7 +336,19 @@ export function resolveMemoryBackendConfig(params: {
 }): ResolvedMemoryBackendConfig {
   const backend = params.cfg.memory?.backend ?? DEFAULT_BACKEND;
   const citations = params.cfg.memory?.citations ?? DEFAULT_CITATIONS;
-  if (backend !== "qmd") {
+  if (backend === "chain") {
+    const chainConfig = params.cfg.memory?.chain;
+    if (!chainConfig) {
+      throw new Error("chain backend requires memory.chain config");
+    }
+    return {
+      backend: "chain",
+      citations,
+      chain: chainConfig,
+    };
+  }
+
+  if (backend !== "qmd" && backend !== "chain") {
     return { backend: "builtin", citations };
   }
 
