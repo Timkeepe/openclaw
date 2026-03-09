@@ -72,7 +72,7 @@ Docs: https://docs.openclaw.ai
 - Telegram/poll restart cleanup: abort the in-flight Telegram API fetch when shutdown or forced polling restarts stop a runner, preventing stale `getUpdates` long polls from colliding with the replacement runner. Landed from contributor PR #23950 by @Gkinthecodeland. Thanks @Gkinthecodeland.
 - Cron/restart catch-up staggering: limit immediate missed-job replay on startup and reschedule the deferred remainder from the post-catchup clock so restart bursts do not starve the gateway or silently skip overdue recurring jobs. Landed from contributor PR #18925 by @rexlunae. Thanks @rexlunae.
 - Cron/owner-only tools: pass trusted isolated cron runs into the embedded agent with owner context so `cron`/`gateway` tooling remains available after the owner-auth hardening narrowed direct-message ownership inference.
-- Voice-call\OpenAI TTS schema parity: add missing `speed` and `instructions` fields to both the plugin JSON schema (AJV) and core Zod TTS schema so config validation accepts already-supported OpenAI TTS runtime parameters. (#39226) Thanks @ademczuk.
+- Voice-call/OpenAI TTS schema parity: add missing `speed` and `instructions` fields to both the plugin JSON schema (AJV) and core Zod TTS schema so config validation accepts already-supported OpenAI TTS runtime parameters. (#39226) Thanks @ademczuk.
 
 ## 2026.3.7
 
