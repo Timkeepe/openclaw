@@ -14,7 +14,7 @@ import {
 } from "../../../agents/agent-scope.js";
 import type { OpenClawConfig } from "../../../config/config.js";
 import { resolveStateDir } from "../../../config/paths.js";
-import { SafeOpenError, writeFileWithinRoot } from "../../../infra/fs-safe.js";
+import { SafeOpenError, readFileWithinRoot, writeFileWithinRoot } from "../../../infra/fs-safe.js";
 import { createSubsystemLogger } from "../../../logging/subsystem.js";
 import {
   parseAgentSessionKey,
@@ -356,7 +356,7 @@ const saveSessionToMemory: HookHandler = async (event) => {
       // one silently overwrites the earlier memory entry.
       if (!slug) {
         const timeSlug = now.toISOString().split("T")[1].split(".")[0].replace(/:/g, "");
-        const rand = Math.random().toString(36).slice(2, 6); // 4-char alphanumeric
+        const rand = Math.random().toString(36).slice(2, 6) || "0000"; // 4-char alphanumeric
         slug = `${timeSlug.slice(0, 6)}-${rand}`;
         log.debug("Using fallback timestamp slug", { slug });
       }
@@ -435,14 +435,27 @@ const saveSessionToMemory: HookHandler = async (event) => {
     // blocks the save via blockSessionSave, the post-hook retraction
     // restores this content instead of deleting — avoids erasing a prior
     // session's history on slug collision or reused redirect targets.
+    //
+    // Security: use readFileWithinRoot for the snapshot — raw fs.readFile
+    // on an unvalidated redirect path could read arbitrary files outside
+    // the workspace (e.g. "legit-subdir/../../../etc/passwd" bypasses the
+    // startsWith("..") pre-flight guard). readFileWithinRoot validates
+    // containment before reading, matching writeFileWithinRoot's boundary.
+    const snapshotRootDir = isRedirected ? canonicalWorkspace : memoryDir;
+    const snapshotRelativePath = isRedirected ? writeRelativePath : filename;
     const writtenFilePath = isRedirected
       ? path.resolve(canonicalWorkspace, writeRelativePath)
       : memoryFilePath;
     let preExistingContent: string | null = null;
     try {
-      preExistingContent = await fs.readFile(writtenFilePath, "utf-8");
+      const snapshot = await readFileWithinRoot({
+        rootDir: snapshotRootDir,
+        relativePath: snapshotRelativePath,
+      });
+      preExistingContent = snapshot.buffer.toString("utf-8");
     } catch {
-      // File doesn't exist yet — expected for fresh writes.
+      // File doesn't exist or path rejected by containment — either way,
+      // no pre-existing content to restore on retraction.
     }
 
     // Write inline (fail-safe: if postHookActions never drains, the file

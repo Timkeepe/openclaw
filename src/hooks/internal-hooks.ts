@@ -292,10 +292,13 @@ export async function triggerInternalHook(event: InternalHookEvent): Promise<voi
   // a chance to mutate event.context, eliminating FIFO ordering issues.
   // Actions execute in push order; errors are caught per-action so one
   // failure doesn't block others.
-  // Guard against manually constructed events that omit postHookActions.
-  // createInternalHookEvent always initializes it, but callers building
-  // events by hand (tests, JS integrations) may not.
-  for (const action of event.postHookActions ?? []) {
+  // Snapshot the array before draining so that actions pushed *by* post-hook
+  // callbacks do not execute in this drain cycle. Without this, a self-
+  // scheduling action (one that pushes another action) could loop infinitely
+  // because Array's for...of iterator is live and re-reads length each step.
+  // The ?? [] guard handles manually constructed events that omit postHookActions.
+  const pendingActions = [...(event.postHookActions ?? [])];
+  for (const action of pendingActions) {
     try {
       await action();
     } catch (err) {
