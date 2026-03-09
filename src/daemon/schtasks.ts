@@ -114,6 +114,33 @@ export type ScheduledTaskInfo = {
   lastRunResult?: string;
 };
 
+// Try multiple known key names; schtasks output varies by Windows version and locale.
+// Win 10 English: "Last Run Result", Win 11 English: "Last Result",
+// German: "Letztes Ergebnis", French: "Dernier résultat", etc.
+function findEntry(entries: Record<string, string>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = entries[key];
+    if (value) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+// Locale-independent fallback: the result code is the only schtasks /V /FO LIST
+// value that is purely numeric (decimal or 0x-prefixed hex).  Require 3+ decimal
+// digits to exclude unrelated small-integer fields like "Instances: 1" or "Priority: 7".
+// Missing codes 0-99 is harmless: they all map to "stopped" anyway.
+const RESULT_CODE_RE = /^(?:0x[0-9a-f]+|\d{3,10})$/i;
+
+function findResultCodeFallback(entries: Record<string, string>): string | undefined {
+  // Collect all matches and only return when exactly one exists, so an unexpected
+  // numeric value (e.g. a port number appearing before the result code in a future
+  // schtasks locale) doesn't silently shadow the real code.
+  const matches = Object.values(entries).filter((v) => RESULT_CODE_RE.test(v.trim()));
+  return matches.length === 1 ? matches[0]!.trim() : undefined;
+}
+
 export function parseSchtasksQuery(output: string): ScheduledTaskInfo {
   const entries = parseKeyValueOutput(output, ":");
   const info: ScheduledTaskInfo = {};
@@ -121,11 +148,14 @@ export function parseSchtasksQuery(output: string): ScheduledTaskInfo {
   if (status) {
     info.status = status;
   }
-  const lastRunTime = entries["last run time"];
+  // "last run" is a secondary lookup for locales/versions that abbreviate
+  // "Last Run Time" to "Last Run" in verbose LIST output.
+  const lastRunTime = findEntry(entries, "last run time", "last run");
   if (lastRunTime) {
     info.lastRunTime = lastRunTime;
   }
-  const lastRunResult = entries["last run result"];
+  const lastRunResult =
+    findEntry(entries, "last run result", "last result") ?? findResultCodeFallback(entries);
   if (lastRunResult) {
     info.lastRunResult = lastRunResult;
   }
