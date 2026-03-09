@@ -27,6 +27,12 @@ export type MonitorTelegramOpts = {
   webhookHost?: string;
   proxyFetch?: typeof fetch;
   webhookUrl?: string;
+  onInboundMessage?: (params: {       
+    sessionKey: string;
+    text: string;
+    channel: string;
+    senderName?: string;
+  }) => void;
   webhookCertPath?: string;
 };
 
@@ -164,19 +170,169 @@ export async function monitorTelegramProvider(opts: MonitorTelegramOpts = {}) {
       return;
     }
 
-    pollingSession = new TelegramPollingSession({
-      token,
-      config: cfg,
-      accountId: account.accountId,
-      runtime: opts.runtime,
-      proxyFetch,
-      abortSignal: opts.abortSignal,
-      runnerOptions: createTelegramRunnerOptions(cfg),
-      getLastUpdateId: () => lastUpdateId,
-      persistUpdateId,
-      log,
-    });
-    await pollingSession.runUntilAbort();
+    // Use grammyjs/runner for concurrent update processing
+    let restartAttempts = 0;
+    let webhookCleared = false;
+    const runnerOptions = createTelegramRunnerOptions(cfg);
+    const waitBeforeRestart = async (buildLine: (delay: string) => string): Promise<boolean> => {
+      restartAttempts += 1;
+      const delayMs = computeBackoff(TELEGRAM_POLL_RESTART_POLICY, restartAttempts);
+      const delay = formatDurationPrecise(delayMs);
+      log(buildLine(delay));
+      try {
+        await sleepWithAbort(delayMs, opts.abortSignal);
+      } catch (sleepErr) {
+        if (opts.abortSignal?.aborted) {
+          return false;
+        }
+        throw sleepErr;
+      }
+      return true;
+    };
+
+    const waitBeforeRetryOnRecoverableSetupError = async (
+      err: unknown,
+      logPrefix: string,
+    ): Promise<boolean> => {
+      if (opts.abortSignal?.aborted) {
+        return false;
+      }
+      if (!isRecoverableTelegramNetworkError(err, { context: "unknown" })) {
+        throw err;
+      }
+      return waitBeforeRestart(
+        (delay) => `${logPrefix}: ${formatErrorMessage(err)}; retrying in ${delay}.`,
+      );
+    };
+
+    const createPollingBot = async (): Promise<TelegramBot | undefined> => {
+      try {
+        return createTelegramBot({
+          token,
+          runtime: opts.runtime,
+          proxyFetch,
+          config: cfg,
+          accountId: account.accountId,
+          onInboundMessage: opts.onInboundMessage,
+          updateOffset: {
+            lastUpdateId,
+            onUpdateId: persistUpdateId,
+          },
+        });
+      } catch (err) {
+        const shouldRetry = await waitBeforeRetryOnRecoverableSetupError(
+          err,
+          "Telegram setup network error",
+        );
+        if (!shouldRetry) {
+          return undefined;
+        }
+        return undefined;
+      }
+    };
+
+    const ensureWebhookCleanup = async (bot: TelegramBot): Promise<"ready" | "retry" | "exit"> => {
+      if (webhookCleared) {
+        return "ready";
+      }
+      try {
+        await withTelegramApiErrorLogging({
+          operation: "deleteWebhook",
+          runtime: opts.runtime,
+          fn: () => bot.api.deleteWebhook({ drop_pending_updates: false }),
+        });
+        webhookCleared = true;
+        return "ready";
+      } catch (err) {
+        const shouldRetry = await waitBeforeRetryOnRecoverableSetupError(
+          err,
+          "Telegram webhook cleanup failed",
+        );
+        return shouldRetry ? "retry" : "exit";
+      }
+    };
+
+    const runPollingCycle = async (bot: TelegramBot): Promise<"continue" | "exit"> => {
+      const runner = run(bot, runnerOptions);
+      activeRunner = runner;
+      let stopPromise: Promise<void> | undefined;
+      const stopRunner = () => {
+        stopPromise ??= Promise.resolve(runner.stop())
+          .then(() => undefined)
+          .catch(() => {
+            // Runner may already be stopped by abort/retry paths.
+          });
+        return stopPromise;
+      };
+      const stopBot = () => {
+        return Promise.resolve(bot.stop())
+          .then(() => undefined)
+          .catch(() => {
+            // Bot may already be stopped by runner stop/abort paths.
+          });
+      };
+      const stopOnAbort = () => {
+        if (opts.abortSignal?.aborted) {
+          void stopRunner();
+        }
+      };
+      opts.abortSignal?.addEventListener("abort", stopOnAbort, { once: true });
+      try {
+        // runner.task() returns a promise that resolves when the runner stops
+        await runner.task();
+        if (opts.abortSignal?.aborted) {
+          return "exit";
+        }
+        const reason = forceRestarted
+          ? "unhandled network error"
+          : "runner stopped (maxRetryTime exceeded or graceful stop)";
+        forceRestarted = false;
+        const shouldRestart = await waitBeforeRestart(
+          (delay) => `Telegram polling runner stopped (${reason}); restarting in ${delay}.`,
+        );
+        return shouldRestart ? "continue" : "exit";
+      } catch (err) {
+        forceRestarted = false;
+        if (opts.abortSignal?.aborted) {
+          throw err;
+        }
+        const isConflict = isGetUpdatesConflict(err);
+        const isRecoverable = isRecoverableTelegramNetworkError(err, { context: "polling" });
+        if (!isConflict && !isRecoverable) {
+          throw err;
+        }
+        const reason = isConflict ? "getUpdates conflict" : "network error";
+        const errMsg = formatErrorMessage(err);
+        const shouldRestart = await waitBeforeRestart(
+          (delay) => `Telegram ${reason}: ${errMsg}; retrying in ${delay}.`,
+        );
+        return shouldRestart ? "continue" : "exit";
+      } finally {
+        opts.abortSignal?.removeEventListener("abort", stopOnAbort);
+        await stopRunner();
+        await stopBot();
+      }
+    };
+
+    while (!opts.abortSignal?.aborted) {
+      const bot = await createPollingBot();
+      if (!bot) {
+        continue;
+      }
+
+      const cleanupState = await ensureWebhookCleanup(bot);
+      if (cleanupState === "retry") {
+        continue;
+      }
+      if (cleanupState === "exit") {
+        return;
+      }
+
+      const state = await runPollingCycle(bot);
+      if (state === "exit") {
+        return;
+      }
+    }
   } finally {
     unregisterHandler();
   }
