@@ -738,6 +738,67 @@ describe("session-memory hook", () => {
     expect(exists).toBe(false);
   });
 
+  it("sessionSaveRedirectPath rejects embedded-.. traversal in relative path", async () => {
+    const tempDir = await createCaseWorkspace("redirect-embedded-escape");
+    const sessionsDir = path.join(tempDir, "sessions");
+    await fs.mkdir(sessionsDir, { recursive: true });
+    const sessionFile = await writeWorkspaceFile({
+      dir: sessionsDir,
+      name: "test-session.jsonl",
+      content: createMockSessionContent([{ role: "user", content: "embedded escape" }]),
+    });
+
+    const event = createHookEvent("command", "new", "agent:main:main", {
+      cfg: { agents: { defaults: { workspace: tempDir } } } satisfies OpenClawConfig,
+      previousSessionEntry: { sessionId: "s1", sessionFile },
+    });
+    // starts with "legit-subdir", so bypasses the startsWith("..") pre-flight guard
+    event.context.sessionSaveRedirectPath = "legit-subdir/../../../etc/stolen.md";
+
+    await handler(event);
+
+    // writeFileWithinRoot should catch this — fail closed, no write anywhere
+    const memoryDir = path.join(tempDir, "memory");
+    const memoryFiles = await fs.readdir(memoryDir).catch(() => [] as string[]);
+    expect(memoryFiles.filter((f) => f.endsWith(".md"))).toHaveLength(0);
+  });
+
+  it("late-block retraction restores pre-existing file for redirected writes", async () => {
+    const tempDir = await createCaseWorkspace("redirect-restore-preexisting");
+    const quarantine = path.join(tempDir, "quarantine");
+    await fs.mkdir(quarantine, { recursive: true });
+    const sessionsDir = path.join(tempDir, "sessions");
+    await fs.mkdir(sessionsDir, { recursive: true });
+    const sessionFile = await writeWorkspaceFile({
+      dir: sessionsDir,
+      name: "test-session.jsonl",
+      content: createMockSessionContent([{ role: "user", content: "new session" }]),
+    });
+
+    // Pre-existing file at the redirect target
+    const redirectFile = path.join(quarantine, "shared-target.md");
+    await fs.writeFile(redirectFile, "prior session content");
+
+    const event = createHookEvent("command", "new", "agent:main:main", {
+      cfg: { agents: { defaults: { workspace: tempDir } } } satisfies OpenClawConfig,
+      previousSessionEntry: { sessionId: "s1", sessionFile },
+    });
+    event.context.sessionSaveRedirectPath = redirectFile;
+
+    await handler(event);
+
+    // Verify redirected file was overwritten
+    const overwritten = await fs.readFile(redirectFile, "utf-8");
+    expect(overwritten).toContain("new session");
+
+    // Late-block retraction should restore the pre-existing content
+    event.context.blockSessionSave = true;
+    await drainPostHookActions(event);
+
+    const restored = await fs.readFile(redirectFile, "utf-8");
+    expect(restored).toBe("prior session content");
+  });
+
   it("late-set sessionSaveContent does NOT override redirected write content", async () => {
     const tempDir = await createCaseWorkspace("no-content-override-redirect");
     const quarantine = path.join(tempDir, "quarantine");

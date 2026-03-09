@@ -431,6 +431,20 @@ const saveSessionToMemory: HookHandler = async (event) => {
 
     const entry = entryParts.join("\n");
 
+    // Snapshot pre-existing file content before writing. If a later hook
+    // blocks the save via blockSessionSave, the post-hook retraction
+    // restores this content instead of deleting — avoids erasing a prior
+    // session's history on slug collision or reused redirect targets.
+    const writtenFilePath = isRedirected
+      ? path.resolve(canonicalWorkspace, writeRelativePath)
+      : memoryFilePath;
+    let preExistingContent: string | null = null;
+    try {
+      preExistingContent = await fs.readFile(writtenFilePath, "utf-8");
+    } catch {
+      // File doesn't exist yet — expected for fresh writes.
+    }
+
     // Write inline (fail-safe: if postHookActions never drains, the file
     // is preserved on disk with the best content available at this point).
     if (isRedirected) {
@@ -482,24 +496,55 @@ const saveSessionToMemory: HookHandler = async (event) => {
     // this bundled handler can set blockSessionSave and still have it honored.
     // blockSessionSave is honored for ALL writes (including redirects) —
     // it's a security primitive meaning "no persistence, period."
-    const writtenFilePath = isRedirected
-      ? path.resolve(canonicalWorkspace, writeRelativePath)
-      : memoryFilePath;
 
     // Post-hook callback — errors propagate to the framework's per-action
     // catch in triggerInternalHook, which provides consistent log formatting
-    // and per-action isolation.
-    event.postHookActions.push(async () => {
+    // and per-action isolation (errors are logged, not propagated to callers).
+    // Retraction is guaranteed under normal filesystem conditions. The only
+    // failure mode is a kernel-level filesystem error (EACCES, EROFS) during
+    // unlink/write — these are re-thrown and logged by triggerInternalHook's
+    // per-action handler but do not propagate to the session caller (by design:
+    // per-action isolation prevents one handler's error from blocking others).
+    (event.postHookActions ??= []).push(async () => {
       // If a later hook blocked the save, retract the file we just wrote.
       if (event.context.blockSessionSave === true) {
-        try {
-          await fs.unlink(writtenFilePath);
-          log.debug("Session save retracted by post-hook (blockSessionSave)", {
+        if (preExistingContent !== null) {
+          // File existed before our write — restore original content
+          // rather than deleting, to avoid erasing prior history.
+          // writeFileWithinRoot errors are NOT swallowed here — they
+          // indicate a real filesystem inconsistency.
+          if (isRedirected) {
+            await writeFileWithinRoot({
+              rootDir: canonicalWorkspace,
+              relativePath: writeRelativePath,
+              data: preExistingContent,
+              encoding: "utf-8",
+            });
+          } else {
+            await writeFileWithinRoot({
+              rootDir: memoryDir,
+              relativePath: filename,
+              data: preExistingContent,
+              encoding: "utf-8",
+            });
+          }
+          log.debug("Session save retracted by post-hook — pre-existing file restored", {
             redirected: isRedirected,
           });
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw err;
+        } else {
+          try {
+            await fs.unlink(writtenFilePath);
+            log.debug("Session save retracted by post-hook (blockSessionSave)", {
+              redirected: isRedirected,
+            });
+          } catch (err) {
+            // ENOENT is expected when the inline write didn't happen.
+            // Re-throw so triggerInternalHook logs it. Note: the error
+            // is caught per-action and does NOT propagate to the caller;
+            // the file may remain on disk if unlink fails (e.g. EACCES).
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw err;
+            }
           }
         }
       }
