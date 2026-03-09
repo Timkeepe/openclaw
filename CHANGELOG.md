@@ -10,7 +10,7 @@ Docs: https://docs.openclaw.ai
 
 ### Fixes
 
-- CLI\update: surface an EBUSY recovery hint when a running process locks the install directory during npm global update on Windows, and scope detection to the rename syscall to avoid false positives. (#40724) Thanks @ademczuk.
+- CLI/update: surface an EBUSY recovery hint when a running process locks the install directory during npm global update on Windows, and scope detection to the rename syscall to avoid false positives. (#40724) Thanks @ademczuk.
 
 ## 2026.3.8
 
