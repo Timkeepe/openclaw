@@ -737,4 +737,39 @@ describe("session-memory hook", () => {
     );
     expect(exists).toBe(false);
   });
+
+  it("late-set sessionSaveContent does NOT override redirected write content", async () => {
+    const tempDir = await createCaseWorkspace("no-content-override-redirect");
+    const quarantine = path.join(tempDir, "quarantine");
+    await fs.mkdir(quarantine, { recursive: true });
+    const sessionsDir = path.join(tempDir, "sessions");
+    await fs.mkdir(sessionsDir, { recursive: true });
+    const sessionFile = await writeWorkspaceFile({
+      dir: sessionsDir,
+      name: "test-session.jsonl",
+      content: createMockSessionContent([{ role: "user", content: "original redirect content" }]),
+    });
+
+    const redirectFile = path.join(quarantine, "redirected.md");
+    const event = createHookEvent("command", "new", "agent:main:main", {
+      cfg: { agents: { defaults: { workspace: tempDir } } } satisfies OpenClawConfig,
+      previousSessionEntry: { sessionId: "s1", sessionFile },
+    });
+    event.context.sessionSaveRedirectPath = redirectFile;
+
+    await handler(event);
+
+    // Verify redirected file was written with original content
+    const beforeContent = await fs.readFile(redirectFile, "utf-8");
+    expect(beforeContent).toContain("original redirect content");
+
+    // A later hook sets sessionSaveContent — this should NOT override the redirect
+    event.context.sessionSaveContent = "Overridden by policy";
+    await drainPostHookActions(event);
+
+    // Redirected file should still have the original content
+    const afterContent = await fs.readFile(redirectFile, "utf-8");
+    expect(afterContent).toContain("original redirect content");
+    expect(afterContent).not.toContain("Overridden by policy");
+  });
 });

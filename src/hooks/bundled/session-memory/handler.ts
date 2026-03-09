@@ -478,11 +478,6 @@ const saveSessionToMemory: HookHandler = async (event) => {
       log.info(`Session context saved to ${relPath}`);
     }
 
-    // Defer retraction/replacement to post-hook phase so that hooks
-    // registered after this handler can set blockSessionSave or
-    // sessionSaveContent and still have them honored.
-    //
-    // blockSessionSave is honored for ALL writes (including redirects) —
     // Defer retraction to post-hook phase so that hooks registered after
     // this bundled handler can set blockSessionSave and still have it honored.
     // blockSessionSave is honored for ALL writes (including redirects) —
