@@ -256,7 +256,7 @@ export async function resolveApiKeyForProvider(params: {
   }
 
   const envCandidates = PROVIDER_ENV_API_KEY_CANDIDATES[normalized];
-  const envHint = envCandidates?.[0];
+  const envHint = envCandidates?.find((k) => k.includes("_API_KEY")) ?? envCandidates?.[0];
   const parts = [
     `No API key found for provider "${provider}".`,
     envHint ? `Set ${envHint} or run` : "Run",
